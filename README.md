@@ -87,6 +87,29 @@ sig
 end
 ```
 
+## Example
+
+`make example` builds and runs [`examples/demo.sml`](examples/demo.sml), which
+runs overlap tests between circles and an AABB, computes a collision manifold
+for two overlapping circles, and inserts/queries/removes shapes in a
+spatial-hash `Grid` (output is byte-identical under MLton and Poly/ML):
+
+```
+Overlap tests:
+  circle r=2 at origin vs circle r=1.5 at (3,0): true
+  AABB [0,0]-[4,4] vs circle r=1.5 at (5,2): true
+  AABB [0,0]-[4,4] vs distant circle r=1 at (10,10): false
+
+Collision manifold for the overlapping circles:
+  normal  = (1.000, 0.000)
+  depth   = 0.500
+  contact = (2.000, 0.000)
+
+Spatial hash grid (cell size 2.0):
+  query near (2,2) with both shapes inserted: ids [2,1]
+  after removing id 1, query near (2,2): ids [2]
+```
+
 ## Testing
 
 ```
