@@ -1,5 +1,7 @@
 # sml-collision
 
+[![CI](https://github.com/sjqtentacles/sml-collision/actions/workflows/ci.yml/badge.svg)](https://github.com/sjqtentacles/sml-collision/actions/workflows/ci.yml)
+
 2D AABB, circle, and SAT convex polygon collision detection in pure Standard ML.
 
 Built on [sml-glm](https://github.com/sjqtentacles/sml-glm) for vector math.
