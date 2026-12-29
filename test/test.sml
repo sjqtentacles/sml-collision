@@ -286,6 +286,19 @@ struct
                  Grid.query (Grid.insert g0 1 (circ (nan,nan,1.0))) everywhere)
       val () = ids "empty polygon is never found" [] (fn () =>
                  Grid.query (Grid.insert g0 1 (Poly [])) (box (0.0,0.0)))
+      fun noNan name sh = ids name [] (fn () => Grid.query (Grid.insert g0 1 sh) everywhere)
+      val () = noNan "segment with one NaN" (seg (nan,0.0,5.0,0.0))
+      val () = noNan "box with one NaN" (rect (nan,0.0,5.0,1.0))
+      val () = noNan "polygon with a NaN in the middle" (poly [(0.0,0.0),(nan,0.0),(1.0,1.0)])
+
+      val () = Harness.section "Large polygons and repeated vertices"
+      val large = rectPoly (0.0,0.0,1.0E9,1.0E9)
+      val () = checkBoth "circle half a unit outside a 1e9 square" false
+                 (large, circ (1.0E9+0.5,5.0E8,0.25))
+      val () = checkManifold "circle reaching into a 1e9 square" 0.5
+                 (large, circ (1.0E9+0.5,5.0E8,1.0))
+      val () = checkManifold "center on a repeated vertex" 1.0
+                 (poly [(0.0,0.0),(0.0,0.0),(2.0,1.0),(~2.0,1.0)], circ (0.0,0.0,1.0))
     in
       Harness.run ()
     end

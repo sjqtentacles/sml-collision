@@ -289,8 +289,9 @@ struct
     | asCircle _ = { center = V.zero, radius = 0.0 }
 
   (* Half-plane test for a convex polygon of either orientation: p is inside if
-     it lies on one side of every edge. The tolerance (1e-9) is relative to the
-     edge lengths. Some side must be clearly non-zero: a point, a segment or a
+     it lies on one side of every edge. The tolerance is a distance: 1e-9 of the
+     length l at hand up to l = 1, then 1e-9 until 1e-12 of l is more, so that it
+     stays far below one unit for large polygons. Some side must be clearly non-zero: a point, a segment or a
      flat polygon has no inside. *)
   and pointInPoly pts p =
     let val n = List.length pts
@@ -301,7 +302,8 @@ struct
               val e = V.sub (b, a)
               val w = V.sub (p, a)
               val s = cross2 (e, w)
-              val tol = 1.0E~9 * V.length e * fmax (V.length e, V.length w)
+              val l = fmax (V.length e, V.length w)
+              val tol = V.length e * fmin (1.0E~9 * l, fmax (1.0E~9, 1.0E~12 * l))
           in if Real.abs s <= tol then 0 else if s > 0.0 then 1 else ~1 end
         val sides = List.tabulate (n, side)
     in (List.exists (fn s => s > 0) sides andalso List.all (fn s => s >= 0) sides)
@@ -381,7 +383,11 @@ struct
             val cp = closestOnSeg (a, b) center
         in (V.length (V.sub (center, cp)), cp, V.sub (b, a)) end
       fun nearer (e as (d, _, _), best as (d', _, _)) = if d < d' then e else best
-      val (dist, cp, e) = List.foldl nearer (edge 0) (List.tabulate (n, edge))
+      (* a repeated vertex gives an edge without a direction: skip it *)
+      val (dist, cp, e) =
+        case List.filter (fn (_, _, e) => V.length e > 0.0) (List.tabulate (n, edge)) of
+          [] => edge 0
+        | first :: rest => List.foldl nearer first rest
       val len = V.length e
     in
       (* a distance that is only rounding error gives no usable direction *)
@@ -487,8 +493,18 @@ struct
 
     (* Range of cells covered by a shape's AABB; NONE for a shape that covers
        nothing (an empty polygon, or a NaN coordinate). *)
+    fun hasNan sh =
+      let fun nan p = Real.isNan (V.x p) orelse Real.isNan (V.y p)
+      in case sh of
+           AABB { min, max } => nan min orelse nan max
+         | Circle { center, radius } => nan center orelse Real.isNan radius
+         | Segment { a, b } => nan a orelse nan b
+         | Poly pts => List.exists nan pts
+      end
+
     fun rangeOf _ (Poly []) = NONE
       | rangeOf size sh =
+          if hasNan sh then NONE else
           let val b = aabbOf sh
               val (ax, ay, bx, by) = (V.x (#min b), V.y (#min b),
                                       V.x (#max b), V.y (#max b))
