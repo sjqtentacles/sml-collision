@@ -7,7 +7,8 @@
      transforms follow the right-handed coordinate system. Angles are in
      radians; use `radians`/`degrees` to convert.
    - `Mat*.mulV` applies a matrix to a (column) vector: result = M * v.
-   - `inverse` returns NONE for singular matrices.
+   - `inverse` returns NONE for singular matrices, including those whose
+     computed determinant is non-zero only through rounding.
    - `normalize` of a zero-length vector returns the zero vector (it never
      divides by zero).
 
@@ -180,7 +181,8 @@ sig
     (* Affine builders. *)
     val translate : Vec3.t -> t
     val scaleM    : Vec3.t -> t
-    val rotate    : real * Vec3.t -> t     (* angle (radians), axis *)
+    (* angle (radians), axis of any length; a zero axis gives the identity *)
+    val rotate    : real * Vec3.t -> t
     val rotateX   : real -> t
     val rotateY   : real -> t
     val rotateZ   : real -> t
@@ -193,6 +195,9 @@ sig
        z in [-1, 1]. `perspective` is the symmetric special case. *)
     val frustum : { left : real, right : real, bottom : real, top : real,
                     near : real, far : real } -> t
+    (* Always a rotation and translation. If `up` is zero or parallel to the
+       view direction (within 1E~13 radians), the world axis least aligned with
+       that direction is used instead; if `eye = center`, the view is along ~z. *)
     val lookAt : { eye : Vec3.t, center : Vec3.t, up : Vec3.t } -> t
 
     val equal  : t * t -> bool
@@ -212,7 +217,8 @@ sig
     val z : t -> real
     val toList : t -> real list
 
-    val fromAxisAngle : Vec3.t * real -> t   (* axis, angle (radians) *)
+    (* axis of any length, angle (radians); a zero axis gives `id` *)
+    val fromAxisAngle : Vec3.t * real -> t
     val add   : t * t -> t
     val scale : real * t -> t
     val mul   : t * t -> t
@@ -220,6 +226,8 @@ sig
     val dot   : t * t -> real
     val length : t -> real
     val normalize : t -> t
+    (* Rotates by the normalized quaternion, as `toMat4` does; the zero
+       quaternion acts as `id`. *)
     val rotateV : t * Vec3.t -> Vec3.t
     val slerp : t * t * real -> t
     val toMat4  : t -> Mat4.t
