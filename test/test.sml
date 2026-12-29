@@ -154,6 +154,138 @@ struct
       val g5 = Grid.clear g3
       val () = Harness.checkBool "after clear, query empty"
                  (true, List.null (Grid.query g5 (box (0.0,0.0))))
+
+      (* ---------------------------------------------------------------- *)
+      fun poly ps = Poly (List.map v ps)
+      fun rect (x0, y0, x1, y1) = AABB { min = v (x0, y0), max = v (x1, y1) }
+      fun rectPoly (x0, y0, x1, y1) = poly [(x0,y0),(x1,y0),(x1,y1),(x0,y1)]
+      fun seg (x0, y0, x1, y1) = Segment { a = v (x0, y0), b = v (x1, y1) }
+      fun move d s =
+        case s of
+          AABB { min, max } => AABB { min = V.add (min, d), max = V.add (max, d) }
+        | Circle { center, radius } => Circle { center = V.add (center, d), radius = radius }
+        | Segment { a, b } => Segment { a = V.add (a, d), b = V.add (b, d) }
+        | Poly ps => Poly (List.map (fn p => V.add (p, d)) ps)
+      (* expected depth; the normal must be unit length, give one contact, and
+         separate the shapes when b moves by slightly more than the depth *)
+      fun checkManifold name depth (a, b) =
+        case collide a b of
+          NONE => Harness.check (name ^ ": SOME manifold") false
+        | SOME m =>
+            (checkReal (name ^ ": depth") (depth, #depth m);
+             checkReal (name ^ ": unit normal") (1.0, V.length (#normal m));
+             Harness.checkInt (name ^ ": one contact") (1, List.length (#contacts m));
+             Harness.checkBool (name ^ ": moving b separates")
+               (false, overlap a (move (V.scale (#depth m + 1.0E~6, #normal m)) b)))
+      fun checkNormal name (x, y) (a, b) =
+        case collide a b of
+          NONE => Harness.check name false
+        | SOME { normal, ... } => Harness.check name (V.approx eps (v (x, y), normal))
+      fun checkBoth name expected (a, b) =
+        (Harness.checkBool (name ^ ": overlap") (expected, overlap a b);
+         Harness.checkBool (name ^ ": overlap, swapped") (expected, overlap b a);
+         Harness.checkBool (name ^ ": collide") (expected, Option.isSome (collide a b));
+         Harness.checkBool (name ^ ": collide, swapped") (expected, Option.isSome (collide b a)))
+
+      val () = Harness.section "Circle manifolds"
+      val unitBox = box (0.0, 0.0)
+      val () = checkManifold "circle inside box" 0.6 (unitBox, circ (0.5,0.5,0.1))
+      val () = checkManifold "circle at box face" 0.25 (unitBox, circ (1.25,0.5,0.5))
+      val () = checkNormal "box to circle is +x" (1.0, 0.0) (unitBox, circ (1.25,0.5,0.5))
+      val () = checkNormal "circle to box is -x" (~1.0, 0.0) (circ (1.25,0.5,0.5), unitBox)
+      val () = checkManifold "circle at box corner" 0.5 (unitBox, circ (1.3,1.4,1.0))
+      val () = checkNormal "corner normal" (0.6, 0.8) (unitBox, circ (1.3,1.4,1.0))
+      val () = checkManifold "center near right face" 0.6 (unitBox, circ (0.9,0.5,0.5))
+      val () = checkNormal "leaves by the right face" (1.0, 0.0) (unitBox, circ (0.9,0.5,0.5))
+      val () = checkManifold "circle touching box" 0.0 (unitBox, circ (1.5,0.5,0.5))
+      val () = checkManifold "circle above segment" 0.5 (seg (0.0,0.0,2.0,0.0), circ (1.0,0.5,1.0))
+      val () = checkManifold "circle past segment end" 0.5 (seg (0.0,0.0,2.0,0.0), circ (2.5,0.0,1.0))
+      val () = checkManifold "center on segment" 1.0 (circ (0.5,0.5,1.0), seg (0.0,0.0,2.0,2.0))
+      val () = checkManifold "center on point segment" 1.0 (seg (3.0,3.0,3.0,3.0), circ (3.0,3.0,1.0))
+      val triangle = [(0.0,0.0),(4.0,0.0),(0.0,3.0)]
+      val () = checkManifold "circle outside polygon edge" 0.5 (poly triangle, circ (2.0,~0.5,1.0))
+      val () = checkManifold "circle inside polygon" 1.5 (poly triangle, circ (1.0,1.0,0.5))
+      val () = checkManifold "circle inside clockwise polygon" 1.5
+                 (poly (List.rev triangle), circ (1.0,1.0,0.5))
+      val () = checkNormal "circle to polygon" (0.0, 1.0) (circ (2.0,~0.5,1.0), poly triangle)
+
+      val () = Harness.section "Depth and normal when one projection contains the other"
+      val () = checkManifold "nested boxes" 2.0 (rect (0.0,0.0,4.0,4.0), rect (1.0,1.0,2.0,2.0))
+      val () = checkManifold "nested boxes, swapped" 2.0 (rect (1.0,1.0,2.0,2.0), rect (0.0,0.0,4.0,4.0))
+      val () = checkManifold "nested polygons" 2.0
+                 (rectPoly (0.0,0.0,4.0,4.0), rectPoly (1.0,1.0,2.0,2.0))
+      val p1 = poly [(0.0,2.0),(5.0,0.0),(5.0,5.0)]
+      val p2 = poly [(1.0,5.0),(3.0,0.0),(6.0,3.0)]
+      val () = checkManifold "normal against the centroids" (17.0 / Math.sqrt 29.0) (p1, p2)
+      val () = checkManifold "normal against the centroids, swapped" (17.0 / Math.sqrt 29.0) (p2, p1)
+
+      val () = Harness.section "Collinear and degenerate segments"
+      val base = seg (0.0,0.0,2.0,0.0)
+      val () = checkBoth "collinear, overlapping" true (base, seg (1.0,0.0,3.0,0.0))
+      val () = checkBoth "collinear, contained" true (base, seg (0.5,0.0,1.5,0.0))
+      val () = checkBoth "collinear, reversed" true (base, seg (3.0,0.0,1.0,0.0))
+      val () = checkBoth "collinear, touching" true (base, seg (2.0,0.0,3.0,0.0))
+      val () = checkBoth "collinear, apart" false (base, seg (2.5,0.0,3.0,0.0))
+      val () = checkBoth "parallel, apart" false (base, seg (0.0,1.0,2.0,1.0))
+      val () = checkBoth "point on segment" true (seg (1.0,0.0,1.0,0.0), base)
+      val () = checkBoth "point beyond segment" false (seg (3.0,0.0,3.0,0.0), base)
+      val () = checkBoth "point beside segment" false (seg (1.0,1.0,1.0,1.0), base)
+      val () = checkBoth "equal points" true (seg (1.0,1.0,1.0,1.0), seg (1.0,1.0,1.0,1.0))
+      val () = checkBoth "different points" false (seg (1.0,1.0,1.0,1.0), seg (2.0,1.0,2.0,1.0))
+      val () = checkBoth "diagonal, decimal coordinates" true
+                 (seg (0.0,0.0,0.2,0.6), seg (0.1,0.3,0.3,0.9))
+      val () = checkBoth "two-point polygons apart" false
+                 (poly [(0.0,0.0),(1.0,0.0)], poly [(2.0,0.0),(3.0,0.0)])
+      val () = checkBoth "two-point polygons overlapping" true
+                 (poly [(0.0,0.0),(2.0,2.0)], poly [(1.0,1.0),(3.0,3.0)])
+      val () = checkBoth "flat polygons apart" false
+                 (poly [(0.0,0.0),(1.0,1.0),(2.0,2.0)], poly [(3.0,3.0),(4.0,4.0),(5.0,5.0)])
+
+      val () = Harness.section "Degenerate polygons"
+      val () = checkBoth "point polygon, far circle" false (poly [(0.0,0.0)], circ (100.0,100.0,1.0))
+      val () = checkBoth "point polygon, near circle" true (poly [(0.0,0.0)], circ (0.5,0.0,1.0))
+      val () = checkBoth "segment polygon, circle on its line" false
+                 (poly [(0.0,0.0),(1.0,0.0)], circ (100.0,0.0,0.5))
+      val () = checkBoth "flat polygon, circle on its line" false
+                 (poly [(0.0,0.0),(1.0,0.0),(2.0,0.0)], circ (100.0,0.0,0.5))
+      val centered = rectPoly (~0.5,~0.5,0.5,0.5)
+      val () = checkBoth "empty polygon, polygon" false (Poly [], centered)
+      val () = checkBoth "empty polygon, box" false (Poly [], rect (~1.0,~1.0,1.0,1.0))
+      val () = checkBoth "empty polygon, segment" false (Poly [], seg (~1.0,0.0,1.0,0.0))
+      val () = checkBoth "empty polygon, circle" false (Poly [], circ (0.0,0.0,1.0))
+      val () = checkBoth "two empty polygons" false (Poly [], Poly [])
+
+      val () = Harness.section "Small coordinates"
+      val () = checkBoth "short segments cross" true
+                 (seg (0.0,0.0,1.0E~7,0.0), seg (5.0E~8,~5.0E~8,5.0E~8,5.0E~8))
+      val () = checkBoth "circle beyond a small triangle" false
+                 (poly [(0.0,0.0),(1.0E~5,0.0),(0.0,1.0E~5)], circ (5.0E~5,5.0E~5,1.0E~6))
+      val () = checkBoth "circle inside a small triangle" true
+                 (poly [(0.0,0.0),(1.0E~5,0.0),(0.0,1.0E~5)], circ (3.0E~6,3.0E~6,1.0E~8))
+
+      val () = Harness.section "Grid with huge and non-finite coordinates"
+      fun ids name expected f =
+        (case SOME (f ()) handle _ => NONE of
+           NONE => Harness.check (name ^ ": raised") false
+         | SOME got => Harness.checkIntList name (expected, got))
+      val inf = Real.posInf
+      val nan = inf - inf
+      val everywhere = rect (Real.negInf, Real.negInf, inf, inf)
+      val () = ids "circle at 3e9 is found there" [1] (fn () =>
+                 Grid.query (Grid.insert g0 1 (circ (3.0E9,0.0,1.0))) (circ (3.0E9,0.0,1.0)))
+      val () = ids "circle at -3e9 is not at the origin" [] (fn () =>
+                 Grid.query (Grid.insert g0 1 (circ (~3.0E9,0.0,1.0))) (box (0.0,0.0)))
+      val () = ids "query with an infinite box" [1,2] (fn () =>
+                 Grid.query (Grid.insert g2 3 (box (~5.0,0.0))) (rect (0.0,0.0,inf,inf)))
+      val () = ids "infinite box is found anywhere" [1,7] (fn () =>
+                 Grid.query (Grid.insert g3 7 everywhere) (box (0.25,0.25)))
+      val () = ids "infinite box can be removed" [1] (fn () =>
+                 Grid.query (Grid.remove (Grid.insert g3 7 everywhere) 7) (box (0.25,0.25)))
+      val () = ids "NaN query finds nothing" [] (fn () => Grid.query g3 (circ (nan,0.0,1.0)))
+      val () = ids "NaN shape is never found" [] (fn () =>
+                 Grid.query (Grid.insert g0 1 (circ (nan,nan,1.0))) everywhere)
+      val () = ids "empty polygon is never found" [] (fn () =>
+                 Grid.query (Grid.insert g0 1 (Poly [])) (box (0.0,0.0)))
     in
       Harness.run ()
     end
