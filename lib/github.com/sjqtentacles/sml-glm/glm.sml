@@ -17,6 +17,18 @@ struct
 
   fun rstr r = Real.fmt (StringCvt.GEN (SOME 6)) r
 
+  (* A sum of squares outside this range has overflowed, or lost precision by
+     underflow; the vector must then be scaled down or up first. *)
+  fun squaresOk s = s >= 1E~280 andalso s <= 1E300
+
+  (* A usable divisor: false for zero, infinity and NaN. *)
+  fun canDivide m = m > 0.0 andalso Real.isFinite m
+
+  (* True if the determinant d cannot be told from zero. `bound` is the same sum
+     of products with every term taken positive, so rounding in the elements and
+     in d itself is a small multiple of the machine epsilon times `bound`. *)
+  fun isSingular (d, bound) = Real.abs d <= 1E~14 * bound
+
   structure Vec2 =
   struct
     type t = real * real
@@ -34,11 +46,23 @@ struct
 
     fun dot ((a,b),(c,d)) : real = a*c + b*d
     fun lengthSq u = dot (u, u)
-    fun length u = Math.sqrt (lengthSq u)
+    fun maxAbs (a,b) = Real.max (Real.abs a, Real.abs b)
+    fun divide ((a,b), m) : t = (a/m, b/m)
+    fun length u =
+      let val s = lengthSq u and m = maxAbs u
+      in if squaresOk s orelse not (canDivide m) then Math.sqrt s
+         else m * Math.sqrt (lengthSq (divide (u, m))) end
     fun dist (u, w) = length (sub (u, w))
     fun normalize u =
-      let val l = length u
-      in if Real.== (l, 0.0) then zero else scale (1.0 / l, u) end
+      let
+        val s = lengthSq u and m = maxAbs u
+        fun unit w = scale (1.0 / Math.sqrt (lengthSq w), w)
+      in
+        if squaresOk s then unit u
+        else if canDivide m then unit (divide (u, m))
+        else if Real.== (m, 0.0) then zero
+        else unit u
+      end
     fun lerp ((a,b),(c,d),t) : t = (a+(c-a)*t, b+(d-b)*t)
 
     fun equal ((a,b),(c,d)) = Real.== (a,c) andalso Real.== (b,d)
@@ -66,11 +90,23 @@ struct
     fun dot ((a,b,c),(d,e,f)) : real = a*d + b*e + c*f
     fun cross ((a,b,c),(d,e,f)) : t = (b*f - c*e, c*d - a*f, a*e - b*d)
     fun lengthSq u = dot (u, u)
-    fun length u = Math.sqrt (lengthSq u)
+    fun maxAbs (a,b,c) = Real.max (Real.max (Real.abs a, Real.abs b), Real.abs c)
+    fun divide ((a,b,c), m) : t = (a/m, b/m, c/m)
+    fun length u =
+      let val s = lengthSq u and m = maxAbs u
+      in if squaresOk s orelse not (canDivide m) then Math.sqrt s
+         else m * Math.sqrt (lengthSq (divide (u, m))) end
     fun dist (u, w) = length (sub (u, w))
     fun normalize u =
-      let val l = length u
-      in if Real.== (l, 0.0) then zero else scale (1.0 / l, u) end
+      let
+        val s = lengthSq u and m = maxAbs u
+        fun unit w = scale (1.0 / Math.sqrt (lengthSq w), w)
+      in
+        if squaresOk s then unit u
+        else if canDivide m then unit (divide (u, m))
+        else if Real.== (m, 0.0) then zero
+        else unit u
+      end
     fun lerp ((a,b,c),(d,e,f),t) : t = (a+(d-a)*t, b+(e-b)*t, c+(f-c)*t)
 
     fun equal ((a,b,c),(d,e,f)) =
@@ -100,11 +136,23 @@ struct
 
     fun dot ((a,b,c,d),(e,f,g,h)) : real = a*e + b*f + c*g + d*h
     fun lengthSq u = dot (u, u)
-    fun length u = Math.sqrt (lengthSq u)
+    fun maxAbs (a,b,c,d) = Real.max (Real.max (Real.max (Real.abs a, Real.abs b), Real.abs c), Real.abs d)
+    fun divide ((a,b,c,d), m) : t = (a/m, b/m, c/m, d/m)
+    fun length u =
+      let val s = lengthSq u and m = maxAbs u
+      in if squaresOk s orelse not (canDivide m) then Math.sqrt s
+         else m * Math.sqrt (lengthSq (divide (u, m))) end
     fun dist (u, ww) = length (sub (u, ww))
     fun normalize u =
-      let val l = length u
-      in if Real.== (l, 0.0) then zero else scale (1.0 / l, u) end
+      let
+        val s = lengthSq u and m = maxAbs u
+        fun unit w = scale (1.0 / Math.sqrt (lengthSq w), w)
+      in
+        if squaresOk s then unit u
+        else if canDivide m then unit (divide (u, m))
+        else if Real.== (m, 0.0) then zero
+        else unit u
+      end
     fun lerp ((a,b,c,d),(e,f,g,h),t) : t =
       (a+(e-a)*t, b+(f-b)*t, c+(g-c)*t, d+(h-d)*t)
 
@@ -149,11 +197,14 @@ struct
 
     fun det ((m00,m10, m01,m11) : t) : real = m00*m11 - m01*m10
 
+    fun detBound ((m00,m10, m01,m11) : t) : real =
+      Real.abs (m00*m11) + Real.abs (m01*m10)
+
     fun inverse (m as (m00,m10, m01,m11) : t) : t option =
       let
         val d = det m
       in
-        if Real.== (d, 0.0) then NONE
+        if isSingular (d, detBound m) then NONE
         else
           let val inv = 1.0 / d
           in SOME (m11*inv, ~m10*inv, ~m01*inv, m00*inv) end
@@ -227,11 +278,20 @@ struct
       - m01*(m10*m22 - m12*m20)
       + m02*(m10*m21 - m11*m20)
 
+    fun detBound ((m00,m10,m20, m01,m11,m21, m02,m12,m22) : t) : real =
+      let
+        fun minor (a, b, c, d) = Real.abs (a*b) + Real.abs (c*d)
+      in
+        Real.abs m00 * minor (m11, m22, m12, m21)
+        + Real.abs m01 * minor (m10, m22, m12, m20)
+        + Real.abs m02 * minor (m10, m21, m11, m20)
+      end
+
     fun inverse (m as (m00,m10,m20, m01,m11,m21, m02,m12,m22) : t) : t option =
       let
         val d = det m
       in
-        if Real.== (d, 0.0) then NONE
+        if isSingular (d, detBound m) then NONE
         else
           let
             val inv = 1.0 / d
@@ -342,6 +402,19 @@ struct
         s0*c5 - s1*c4 + s2*c3 + s3*c2 - s4*c1 + s5*c0
       end
 
+    (* the expansion in `det` with every product taken positive *)
+    fun detBound m =
+      let
+        fun minor (r1, r2) (c1, c2) =
+          Real.abs (idx (m,r1,c1) * idx (m,r2,c2))
+          + Real.abs (idx (m,r2,c1) * idx (m,r1,c2))
+        fun term (cs, cs') = minor (0,1) cs * minor (2,3) cs'
+      in
+        List.foldl (fn (p, acc) => acc + term p) 0.0
+          [((0,1),(2,3)), ((0,2),(1,3)), ((0,3),(1,2)),
+           ((1,2),(0,3)), ((1,3),(0,2)), ((2,3),(0,1))]
+      end
+
     fun inverse m =
       let
         fun e (r,c) = idx (m,r,c)
@@ -359,7 +432,7 @@ struct
         val c0 = e(2,0)*e(3,1) - e(3,0)*e(2,1)
         val d = s0*c5 - s1*c4 + s2*c3 + s3*c2 - s4*c1 + s5*c0
       in
-        if Real.== (d, 0.0) then NONE
+        if isSingular (d, detBound m) then NONE
         else
           let
             val invd = 1.0 / d
@@ -402,9 +475,8 @@ struct
       fromRows ((x,0.0,0.0,0.0),(0.0,y,0.0,0.0),
                 (0.0,0.0,z,0.0),(0.0,0.0,0.0,1.0))
 
-    fun rotate (angle, axis) =
+    fun rotateUnit (angle, (ax,ay,az)) =
       let
-        val (ax,ay,az) = Vec3.normalize axis
         val c = Math.cos angle
         val s = Math.sin angle
         val t = 1.0 - c
@@ -415,6 +487,9 @@ struct
            ( t*ax*az - s*ay,   t*ay*az + s*ax,  t*az*az + c,     0.0),
            ( 0.0,              0.0,             0.0,             1.0))
       end
+    fun rotate (angle, axis) =
+      if Vec3.equal (axis, Vec3.zero) then id
+      else rotateUnit (angle, Vec3.normalize axis)
     fun rotateX a = rotate (a, (1.0,0.0,0.0))
     fun rotateY a = rotate (a, (0.0,1.0,0.0))
     fun rotateZ a = rotate (a, (0.0,0.0,1.0))
@@ -474,9 +549,33 @@ struct
         build (fn k => Array.sub (a, k))
       end
 
+    (* The world axis least aligned with a unit vector. *)
+    fun awayFrom (x, y, z) =
+      let val (ax, ay, az) = (Real.abs x, Real.abs y, Real.abs z)
+      in if ax <= ay andalso ax <= az then (1.0, 0.0, 0.0)
+         else if ay <= az then (0.0, 1.0, 0.0)
+         else (0.0, 0.0, 1.0) end
+
+    (* The up vector to use with the unit view direction f. If `up` is nearly
+       parallel to f, `side` still points the right way but rounding tilts it
+       towards f; the vector at right angles to both does not have that problem.
+       Closer still, `side` is mostly rounding error and means nothing. *)
+    fun usableUp (f, up) =
+      let
+        val side = Vec3.cross (f, Vec3.normalize up)
+        val sine = Vec3.length side
+      in
+        if sine <= 1E~13 then awayFrom f
+        else if sine <= 1E~8 then Vec3.cross (Vec3.normalize side, f)
+        else up
+      end
+
     fun lookAt {eye, center, up} =
       let
-        val f = Vec3.normalize (Vec3.sub (center, eye))   (* forward *)
+        val toCenter = Vec3.sub (center, eye)
+        val f = if Vec3.equal (toCenter, Vec3.zero) then (0.0, 0.0, ~1.0)
+                else Vec3.normalize toCenter              (* forward *)
+        val up = usableUp (f, up)
         val s = Vec3.normalize (Vec3.cross (f, up))       (* right *)
         val u = Vec3.cross (s, f)                         (* true up *)
         val (sx,sy,sz) = s
@@ -523,13 +622,15 @@ struct
     fun toList (a,b,c,d) = [a,b,c,d]
 
     fun fromAxisAngle (axis, angle) =
-      let
-        val (ax,ay,az) = Vec3.normalize axis
-        val half = angle / 2.0
-        val s = Math.sin half
-      in
-        (Math.cos half, ax*s, ay*s, az*s)
-      end
+      if Vec3.equal (axis, Vec3.zero) then id
+      else
+        let
+          val (ax,ay,az) = Vec3.normalize axis
+          val half = angle / 2.0
+          val s = Math.sin half
+        in
+          (Math.cos half, ax*s, ay*s, az*s)
+        end
 
     fun add ((a,b,c,d),(e,f,g,h)) : t = (a+e, b+f, c+g, d+h)
     fun scale (s,(a,b,c,d)) : t = (s*a, s*b, s*c, s*d)
@@ -543,13 +644,13 @@ struct
 
     fun conj (a,b,c,d) : t = (a, ~b, ~c, ~d)
     fun dot ((a,b,c,d),(e,f,g,h)) : real = a*e + b*f + c*g + d*h
-    fun length q = Math.sqrt (dot (q, q))
+    fun length (q : t) = Vec4.length q
     fun normalize q =
-      let val l = length q
-      in if Real.== (l, 0.0) then id else scale (1.0 / l, q) end
+      if Vec4.equal (q, Vec4.zero) then id else Vec4.normalize q
 
     fun rotateV (q, (vx,vy,vz)) =
       let
+        val q = normalize q
         val (_, rx, ry, rz) = mul (mul (q, (0.0, vx, vy, vz)), conj q)
       in
         (rx, ry, rz)

@@ -16,10 +16,12 @@ both [MLton](http://mlton.org/) and [Poly/ML](https://polyml.org/).
 - **Convex polygons (CCW)** via the **Separating Axis Theorem (SAT)**, including
   polygon-vs-AABB (the AABB is treated as a 4-point polygon).
 - **Segments** as degenerate shapes, with point/segment-vs-box and -vs-circle tests.
-- **Collision manifolds** (`collide`): contact normal, positive penetration depth,
-  and an approximate contact point.
+- **Collision manifolds** (`collide`) for every pair of shapes: unit contact
+  normal, penetration depth, and an approximate contact point. Moving the second
+  shape by `depth` along the normal separates the two (depth 0: they only touch).
 - **Spatial hash `Grid`** — a pure, persistent broad-phase that buckets shapes by
-  cell and returns candidate ids overlapping a query shape's AABB.
+  cell and returns candidate ids overlapping a query shape's AABB. Cell indices
+  are limited to ±(2^30 − 1); shapes further out share the outermost cells.
 
 Boundary contact is treated as overlapping (closed tests): two AABBs sharing an
 edge, or two circles exactly `r1 + r2` apart, both report `true`.

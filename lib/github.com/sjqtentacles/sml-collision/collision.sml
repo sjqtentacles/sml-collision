@@ -24,6 +24,18 @@ struct
   fun fmax (a : real, b) = if a > b then a else b
   fun clampf (x, lo, hi) = if x < lo then lo else if x > hi then hi else x
 
+  (* z component of the cross product of two vectors *)
+  fun cross2 (u, w) = V.x u * V.y w - V.y u * V.x w
+
+  (* negation that never yields a negative zero *)
+  fun opposite u = V.sub (V.zero, u)
+
+  (* Penetration of the interval [minA, maxA] with [minB, maxB]: how far B has
+     to move to clear A, and whether that is in the positive direction. *)
+  fun penetration (minA, maxA, minB, maxB) =
+    let val up = maxA - minB and down = maxB - minA
+    in if up <= down then (up, true) else (down, false) end
+
   (* ------------------------------------------------------------------ *)
   (* AABB helpers *)
 
@@ -120,44 +132,45 @@ struct
         in List.foldl step (d0, d0) rest end
 
   (* SAT for two convex polygons. Returns SOME (normal, depth) when they
-     overlap, where normal is a unit separating axis pointing from a to b
-     and depth is the minimum penetration. NONE when a gap exists. *)
-  fun satPolys (ptsA, ptsB) =
+     overlap, where depth is the smallest distance that separates them and
+     normal is the unit direction in which to move b to do so. NONE when a gap
+     wider than `slack` exists, or when either polygon is empty. *)
+  fun satWith slack ([], _) = NONE
+    | satWith slack (_, []) = NONE
+    | satWith slack (ptsA, ptsB) =
     let
-      val axes = edgeNormals ptsA @ edgeNormals ptsB
-      (* centroid direction, used to orient the normal from a toward b *)
-      fun centroid pts =
-        let val n = Real.fromInt (List.length pts)
-            val sx = List.foldl (fn (p, s) => s + V.x p) 0.0 pts
-            val sy = List.foldl (fn (p, s) => s + V.y p) 0.0 pts
-        in V.v (sx / n, sy / n) end
-      val dir = V.sub (centroid ptsB, centroid ptsA)
-    in
-      (* Any separating axis aborts immediately to NONE. *)
-      let
-        fun loop2 ([], best) = best
-          | loop2 (axis :: rest, best) =
-              let val len = V.length axis
-              in if len < 1.0E~12 then loop2 (rest, best)
-                 else
-                   let val n = V.scale (1.0 / len, axis)
-                       val (minA, maxA) = project (n, ptsA)
-                       val (minB, maxB) = project (n, ptsB)
-                   in if maxA < minB orelse maxB < minA
-                      then NONE
-                      else
-                        let val overlapDepth = fmin (maxA, maxB) - fmax (minA, minB)
-                            val n = if V.dot (n, dir) < 0.0 then V.neg n else n
-                            val better =
-                              case best of
-                                NONE => SOME (n, overlapDepth)
-                              | SOME (_, d) =>
-                                  if overlapDepth < d then SOME (n, overlapDepth) else best
-                        in loop2 (rest, better) end
-                   end
-              end
-      in loop2 (axes, NONE) end
-    end
+      fun loop ([], best) = best
+        | loop (axis :: rest, best) =
+            let val len = V.length axis
+            in if len < 1.0E~12 then loop (rest, best)
+               else
+                 let val n = V.scale (1.0 / len, axis)
+                     val (minA, maxA) = project (n, ptsA)
+                     val (minB, maxB) = project (n, ptsB)
+                 in if minB - maxA > slack orelse minA - maxB > slack
+                    then NONE
+                    else
+                      let val (d, forward) = penetration (minA, maxA, minB, maxB)
+                          val d = fmax (d, 0.0)
+                          val better =
+                            case best of
+                              NONE => true
+                            | SOME (_, d') => d < d'
+                      in loop (rest,
+                               if better
+                               then SOME (if forward then n else opposite n, d)
+                               else best)
+                      end
+                 end
+            end
+        (* A point, a segment or a flat polygon has no edge normal that separates
+           it from another shape on the same line. The coordinate axes do: two
+           distinct points differ in x or in y. *)
+        val axes = edgeNormals ptsA @ edgeNormals ptsB
+                   @ [V.v (1.0, 0.0), V.v (0.0, 1.0)]
+    in loop (axes, NONE) end
+
+  val satPolys = satWith 0.0
 
   (* ------------------------------------------------------------------ *)
   (* segment / point helpers *)
@@ -186,25 +199,52 @@ struct
     in V.lengthSq (V.sub (#center c, cp)) <= Real.abs (#radius c) * Real.abs (#radius c)
     end
 
-  (* Segment vs AABB: true if either endpoint is inside, or the segment
-     crosses any box edge. We treat the box as 4 edges (segments). *)
-  fun segSegIntersect (p1, p2) (q1, q2) =
-    let fun cross (ax, ay, bx, by) = ax * by - ay * bx
-        val r = V.sub (p2, p1)
+  (* Do two segments that are not parallel cross? The parallel test compares
+     the sine of the angle between them, so it does not depend on scale. *)
+  fun parallel (r, s) =
+    Real.abs (cross2 (r, s)) <= 1.0E~12 * V.length r * V.length s
+
+  fun segSegCross (p1, p2) (q1, q2) =
+    let val r = V.sub (p2, p1)
         val s = V.sub (q2, q1)
-        val rxs = cross (V.x r, V.y r, V.x s, V.y s)
         val qp = V.sub (q1, p1)
-        val qpxr = cross (V.x qp, V.y qp, V.x r, V.y r)
     in
-      if Real.abs rxs < 1.0E~12 then
-        (* parallel; treat as non-crossing for our purposes *)
-        false
-      else
-        let val t = cross (V.x qp, V.y qp, V.x s, V.y s) / rxs
-            val u = qpxr / rxs
+      not (parallel (r, s))
+      andalso
+        let val rxs = cross2 (r, s)
+            val t = cross2 (qp, s) / rxs
+            val u = cross2 (qp, r) / rxs
         in t >= 0.0 andalso t <= 1.0 andalso u >= 0.0 andalso u <= 1.0 end
     end
 
+  (* Do two segments on one line share a point? Either may be a single point;
+     two single points must be equal. *)
+  fun segSegCollinear (p1, p2) (q1, q2) =
+    let val r = V.sub (p2, p1)
+        val s = V.sub (q2, q1)
+        val qp = V.sub (q1, p1)
+        val d = if V.lengthSq r >= V.lengthSq s then r else s
+        val len = V.length d
+        (* is q1 on the line through p1 along d, up to rounding? *)
+        fun sameLine () =
+          Real.abs (cross2 (qp, d)) <= 1.0E~12 * len * fmax (len, V.length qp)
+        fun along u = V.dot (u, d)
+        val (r1, q1', q2') = (along r, along qp, along (V.add (qp, s)))
+    in
+      if len <= 0.0 then V.equal (p1, q1)
+      else
+        parallel (r, s) andalso sameLine ()
+        andalso fmax (0.0, r1) >= fmin (q1', q2')
+        andalso fmax (q1', q2') >= fmin (0.0, r1)
+    end
+
+  fun segSegOverlap (a1, b1) (a2, b2) =
+    V.equal (a1, a2) orelse V.equal (a1, b2) orelse V.equal (b1, a2)
+    orelse V.equal (b1, b2) orelse segSegCross (a1, b1) (a2, b2)
+    orelse segSegCollinear (a1, b1) (a2, b2)
+
+  (* Segment vs AABB: true if either endpoint is inside, or the segment
+     crosses any box edge. We treat the box as 4 edges (segments). *)
   fun segBoxOverlap (a, b) (bx : aabb) =
     let val bx = normBox bx
     in pointInBox bx a orelse pointInBox bx b
@@ -213,10 +253,10 @@ struct
            val c10 = V.v (V.x (#max bx), V.y (#min bx))
            val c11 = #max bx
            val c01 = V.v (V.x (#min bx), V.y (#max bx))
-       in segSegIntersect (a, b) (c00, c10)
-          orelse segSegIntersect (a, b) (c10, c11)
-          orelse segSegIntersect (a, b) (c11, c01)
-          orelse segSegIntersect (a, b) (c01, c00)
+       in segSegCross (a, b) (c00, c10)
+          orelse segSegCross (a, b) (c10, c11)
+          orelse segSegCross (a, b) (c11, c01)
+          orelse segSegCross (a, b) (c01, c00)
        end
     end
 
@@ -234,9 +274,7 @@ struct
     | (Segment { a, b }, AABB bx) => segBoxOverlap (a, b) bx
     | (AABB bx, Segment { a, b }) => segBoxOverlap (a, b) bx
     | (Segment { a = a1, b = b1 }, Segment { a = a2, b = b2 }) =>
-        (* degenerate-friendly: coincident endpoints or true crossing *)
-        V.equal (a1, a2) orelse V.equal (a1, b2) orelse V.equal (b1, a2)
-        orelse V.equal (b1, b2) orelse segSegIntersect (a1, b1) (a2, b2)
+        segSegOverlap (a1, b1) (a2, b2)
     | _ =>
         (* anything involving a Poly (and Poly/Circle) goes through SAT,
            with Circle approximated by sampling its support is overkill;
@@ -250,26 +288,33 @@ struct
   and asCircle (Circle c) = c
     | asCircle _ = { center = V.zero, radius = 0.0 }
 
+  (* Half-plane test for a convex polygon of either orientation: p is inside if
+     it lies on one side of every edge. The tolerance is a distance: 1e-9 of the
+     length l at hand up to l = 1, then 1e-9 until 1e-12 of l is more, so that it
+     stays far below one unit for large polygons. Some side must be clearly non-zero: a point, a segment or a
+     flat polygon has no inside. *)
+  and pointInPoly pts p =
+    let val n = List.length pts
+        val arr = Vector.fromList pts
+        fun side i =
+          let val a = Vector.sub (arr, i)
+              val b = Vector.sub (arr, (i + 1) mod n)
+              val e = V.sub (b, a)
+              val w = V.sub (p, a)
+              val s = cross2 (e, w)
+              val l = fmax (V.length e, V.length w)
+              val tol = V.length e * fmin (1.0E~9 * l, fmax (1.0E~9, 1.0E~12 * l))
+          in if Real.abs s <= tol then 0 else if s > 0.0 then 1 else ~1 end
+        val sides = List.tabulate (n, side)
+    in (List.exists (fn s => s > 0) sides andalso List.all (fn s => s >= 0) sides)
+       orelse
+       (List.exists (fn s => s < 0) sides andalso List.all (fn s => s <= 0) sides)
+    end
+
   (* Polygon vs circle: circle overlaps polygon iff its center is inside the
      polygon or within radius of some edge. *)
   and polyCircleOverlap pts (c : circle) =
     let
-      fun pointInPoly p =
-        (* winding / half-plane test for convex CCW polygon: inside if on the
-           left (>=0) of every edge. We allow either orientation by checking
-           consistency of signs. *)
-        let val n = List.length pts
-            val arr = Vector.fromList pts
-            fun side i =
-              let val a = Vector.sub (arr, i)
-                  val b = Vector.sub (arr, (i + 1) mod n)
-                  val e = V.sub (b, a)
-                  val w = V.sub (p, a)
-              in V.x e * V.y w - V.y e * V.x w end
-            val sides = List.tabulate (n, side)
-            val allNonNeg = List.all (fn s => s >= ~1.0E~9) sides
-            val allNonPos = List.all (fn s => s <= 1.0E~9) sides
-        in allNonNeg orelse allNonPos end
       val r2 = Real.abs (#radius c) * Real.abs (#radius c)
       val n = List.length pts
       val arr = Vector.fromList pts
@@ -280,7 +325,7 @@ struct
         in V.lengthSq (V.sub (#center c, cp)) <= r2 end
     in
       if n = 0 then false
-      else pointInPoly (#center c)
+      else pointInPoly pts (#center c)
            orelse List.exists edgeNear (List.tabulate (n, fn i => i))
     end
 
@@ -292,18 +337,20 @@ struct
     in if not (aabbOverlap a b) then NONE
        else
          let
-           (* overlap on each axis *)
-           val ox = fmin (V.x (#max a), V.x (#max b)) - fmax (V.x (#min a), V.x (#min b))
-           val oy = fmin (V.y (#max a), V.y (#max b)) - fmax (V.y (#min a), V.y (#min b))
+           (* distance that separates the boxes on each axis *)
+           val (ox, right) =
+             penetration (V.x (#min a), V.x (#max a), V.x (#min b), V.x (#max b))
+           val (oy, up) =
+             penetration (V.y (#min a), V.y (#max a), V.y (#min b), V.y (#max b))
            val ca = V.scale (0.5, V.add (#min a, #max a))
            val cb = V.scale (0.5, V.add (#min b, #max b))
            val contact = V.scale (0.5, V.add (ca, cb))
          in
            if ox <= oy then
-             let val sign = if V.x cb >= V.x ca then 1.0 else ~1.0
+             let val sign = if right then 1.0 else ~1.0
              in SOME { normal = V.v (sign, 0.0), depth = ox, contacts = [contact] } end
            else
-             let val sign = if V.y cb >= V.y ca then 1.0 else ~1.0
+             let val sign = if up then 1.0 else ~1.0
              in SOME { normal = V.v (0.0, sign), depth = oy, contacts = [contact] } end
          end
     end
@@ -322,8 +369,64 @@ struct
          in SOME { normal = normal, depth = depth, contacts = [contact] } end
     end
 
-  fun polyCollide (ptsA, ptsB) : manifold option =
-    case satPolys (ptsA, ptsB) of
+  (* Manifold of a non-empty polygon (possibly a point or segment) and a circle
+     known to overlap it. The normal points from the polygon to the circle and
+     the contact is the point of the polygon's boundary nearest the center. *)
+  fun polyCircleCollide pts ({ center, radius } : circle) : manifold =
+    let
+      val r = Real.abs radius
+      val n = List.length pts
+      val arr = Vector.fromList pts
+      fun edge i =
+        let val a = Vector.sub (arr, i)
+            val b = Vector.sub (arr, (i + 1) mod n)
+            val cp = closestOnSeg (a, b) center
+        in (V.length (V.sub (center, cp)), cp, V.sub (b, a)) end
+      fun nearer (e as (d, _, _), best as (d', _, _)) = if d < d' then e else best
+      (* a repeated vertex gives an edge without a direction: skip it *)
+      val (dist, cp, e) =
+        case List.filter (fn (_, _, e) => V.length e > 0.0) (List.tabulate (n, edge)) of
+          [] => edge 0
+        | first :: rest => List.foldl nearer first rest
+      val len = V.length e
+    in
+      (* a distance that is only rounding error gives no usable direction *)
+      if dist > 1.0E~12 * fmax (r, len) andalso not (pointInPoly pts center) then
+        { normal = V.scale (1.0 / dist, V.sub (center, cp)),
+          depth = fmax (r - dist, 0.0), contacts = [cp] }
+      else
+        (* center inside, or on an edge: leave through the nearest edge *)
+        let
+          val perp = if len > 0.0 then V.v (V.y e / len, 0.0 - V.x e / len)
+                     else V.v (1.0, 0.0)
+          val inward = List.foldl
+                         (fn (p, acc) => acc + V.dot (perp, V.sub (p, cp))) 0.0 pts
+        in { normal = if inward > 0.0 then opposite perp else perp,
+             depth = r + dist, contacts = [cp] }
+        end
+    end
+
+  fun boxCircleCollide b (c : circle) : manifold =
+    let val b = normBox b
+        val cp = closestOnBox b (#center c)
+        val d = V.sub (#center c, cp)
+        val dist = V.length d
+    in if dist > 0.0
+       then { normal = V.scale (1.0 / dist, d),
+              depth = fmax (Real.abs (#radius c) - dist, 0.0), contacts = [cp] }
+       else polyCircleCollide (boxToPoly b) c
+    end
+
+  fun shapeCircleCollide (AABB b) c = boxCircleCollide b c
+    | shapeCircleCollide (Segment { a, b }) c = polyCircleCollide [a, b] c
+    | shapeCircleCollide (Poly pts) c = polyCircleCollide pts c
+    | shapeCircleCollide (Circle c0) c =
+        polyCircleCollide [#center c0]
+          { center = #center c,
+            radius = Real.abs (#radius c0) + Real.abs (#radius c) }
+
+  fun polyCollide sat (ptsA, ptsB) : manifold option =
+    case sat (ptsA, ptsB) of
       NONE => NONE
     | SOME (normal, depth) =>
         let
@@ -339,12 +442,29 @@ struct
     case (s1, s2) of
       (AABB a, AABB b) => aabbCollide a b
     | (Circle a, Circle b) => circleCollide a b
+    | (_, Circle c) =>
+        if overlap s1 s2 then SOME (shapeCircleCollide s1 c) else NONE
+    | (Circle c, _) =>
+        if overlap s1 s2 then
+          let val { normal, depth, contacts } = shapeCircleCollide s2 c
+          in SOME { normal = opposite normal, depth = depth, contacts = contacts } end
+        else NONE
     | _ =>
         (case (shapeToPoly s1, shapeToPoly s2) of
-           (SOME pa, SOME pb) => polyCollide (pa, pb)
-         | _ => if overlap s1 s2
-                then SOME { normal = V.v (0.0, 0.0), depth = 0.0, contacts = [] }
-                else NONE)
+           (SOME pa, SOME pb) =>
+             let fun exact () = polyCollide satPolys (pa, pb)
+             in case (s1, s2) of
+                  (Poly _, _) => exact ()
+                | (_, Poly _) => exact ()
+                | _ =>
+                    (* `overlap` decides these pairs without SAT. Here SAT only
+                       supplies normal and depth, so rounding cannot make the
+                       two disagree. *)
+                    if overlap s1 s2
+                    then polyCollide (satWith Real.posInf) (pa, pb)
+                    else NONE
+             end
+         | _ => NONE)
 
   (* ------------------------------------------------------------------ *)
   (* Grid — pure spatial hash over fixed-size square cells. *)
@@ -352,25 +472,63 @@ struct
   structure Grid =
   struct
     type cell = int * int
+    type range = { x0 : int, y0 : int, x1 : int, y1 : int }   (* inclusive *)
     type t = { cell : real,
                items : (int * shape) list,           (* id -> shape *)
-               cells : (cell * int list) list }       (* cell -> ids *)
+               cells : (cell * int list) list,        (* cell -> ids *)
+               wide : (int * range) list }            (* ids not listed in cells *)
 
-    fun make c = { cell = if c <= 0.0 then 1.0 else c, items = [], cells = [] }
+    fun make c = { cell = if c > 0.0 then c else 1.0, items = [], cells = [], wide = [] }
 
-    fun cellOf size x = Real.floor (x / size)
+    (* Cell indices are clamped to +-(2^30 - 1), so that they, and the width of
+       a range, fit a 32-bit int on every compiler. *)
+    val maxIndex = 1073741823
+    fun cellOf size x =
+      let val q = x / size
+          val lim = Real.fromInt maxIndex
+      in if q >= lim then maxIndex
+         else if q <= ~lim then ~maxIndex
+         else Real.floor q
+      end
 
-    (* All cells covered by a shape's AABB. *)
-    fun cellsOfShape size sh =
-      let val b = aabbOf sh
-          val cx0 = cellOf size (V.x (#min b))
-          val cy0 = cellOf size (V.y (#min b))
-          val cx1 = cellOf size (V.x (#max b))
-          val cy1 = cellOf size (V.y (#max b))
-          val xs = List.tabulate (cx1 - cx0 + 1, fn i => cx0 + i)
-          val ys = List.tabulate (cy1 - cy0 + 1, fn j => cy0 + j)
+    (* Range of cells covered by a shape's AABB; NONE for a shape that covers
+       nothing (an empty polygon, or a NaN coordinate). *)
+    fun hasNan sh =
+      let fun nan p = Real.isNan (V.x p) orelse Real.isNan (V.y p)
+      in case sh of
+           AABB { min, max } => nan min orelse nan max
+         | Circle { center, radius } => nan center orelse Real.isNan radius
+         | Segment { a, b } => nan a orelse nan b
+         | Poly pts => List.exists nan pts
+      end
+
+    fun rangeOf _ (Poly []) = NONE
+      | rangeOf size sh =
+          if hasNan sh then NONE else
+          let val b = aabbOf sh
+              val (ax, ay, bx, by) = (V.x (#min b), V.y (#min b),
+                                      V.x (#max b), V.y (#max b))
+              fun bad x = Real.isNan (x / size)
+          in if bad ax orelse bad ay orelse bad bx orelse bad by then NONE
+             else SOME { x0 = cellOf size ax, y0 = cellOf size ay,
+                         x1 = cellOf size bx, y1 = cellOf size by }
+          end
+
+    (* A shape over more cells than this is kept in `wide`, not in each cell. *)
+    val maxCells = 4096
+    fun isWide ({ x0, y0, x1, y1 } : range) =
+      let val w = x1 - x0 + 1 and h = y1 - y0 + 1
+      in w > maxCells orelse h > maxCells orelse w * h > maxCells end
+
+    fun cellsOf ({ x0, y0, x1, y1 } : range) =
+      let val xs = List.tabulate (x1 - x0 + 1, fn i => x0 + i)
+          val ys = List.tabulate (y1 - y0 + 1, fn j => y0 + j)
       in List.concat (List.map (fn ix => List.map (fn iy => (ix, iy)) ys) xs)
       end
+
+    fun meets (a : range, b : range) =
+      #x0 a <= #x1 b andalso #x0 b <= #x1 a
+      andalso #y0 a <= #y1 b andalso #y0 b <= #y1 a
 
     fun addToCell (cells, key, id) =
       let fun go [] = [(key, [id])]
@@ -390,23 +548,42 @@ struct
     fun remove (g : t) id =
       { cell = #cell g,
         items = List.filter (fn (i, _) => i <> id) (#items g),
-        cells = removeId (#cells g, id) }
+        cells = removeId (#cells g, id),
+        wide = List.filter (fn (i, _) => i <> id) (#wide g) }
 
     fun insert (g : t) id sh =
       let val g = remove g id   (* re-insert semantics *)
-          val keys = cellsOfShape (#cell g) sh
-          val cells' = List.foldl (fn (k, cs) => addToCell (cs, k, id)) (#cells g) keys
-      in { cell = #cell g, items = (id, sh) :: #items g, cells = cells' } end
+          val (cells, wide) =
+            case rangeOf (#cell g) sh of
+              NONE => (#cells g, #wide g)
+            | SOME rg =>
+                if isWide rg then (#cells g, (id, rg) :: #wide g)
+                else (List.foldl (fn (k, cs) => addToCell (cs, k, id))
+                                 (#cells g) (cellsOf rg),
+                      #wide g)
+      in { cell = #cell g, items = (id, sh) :: #items g, cells = cells, wide = wide } end
 
-    fun clear (g : t) = { cell = #cell g, items = [], cells = [] }
+    fun clear (g : t) = { cell = #cell g, items = [], cells = [], wide = [] }
 
     fun query (g : t) sh =
-      let val keys = cellsOfShape (#cell g) sh
-          fun idsIn key =
+      let fun idsIn key =
             case List.find (fn (k, _) => k = key) (#cells g) of
               SOME (_, ids) => ids
             | NONE => []
-          val raw = List.concat (List.map idsIn keys)
+          fun inCells rg =
+            if isWide rg then
+              (* fewer stored cells than covered ones: walk the stored cells *)
+              List.concat (List.map
+                (fn ((x, y), ids) =>
+                   if meets ({ x0 = x, y0 = y, x1 = x, y1 = y }, rg) then ids else [])
+                (#cells g))
+            else List.concat (List.map idsIn (cellsOf rg))
+          val raw =
+            case rangeOf (#cell g) sh of
+              NONE => []
+            | SOME rg =>
+                inCells rg
+                @ List.map #1 (List.filter (fn (_, r) => meets (r, rg)) (#wide g))
           (* dedup preserving order *)
           fun dedup ([], _) = []
             | dedup (x :: xs, seen) =

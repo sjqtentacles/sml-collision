@@ -11,8 +11,12 @@
      two AABBs that share an edge, two circles exactly r1+r2 apart) counts as
      overlapping: the tests are closed (>= / <=).
    - `collide a b` returns SOME manifold when the shapes intersect, with a
-     contact normal, a positive penetration `depth`, and one or more approximate
-     contact points. The normal points from the first shape toward the second.
+     unit contact normal, a penetration `depth`, and one or more approximate
+     contact points. Moving the second shape by `depth` along the normal
+     separates the two, and no shorter move does; `depth` is 0 when the shapes
+     only touch.
+   - `Poly []` overlaps nothing. A `Poly` of one or two points is a point or a
+     segment.
    - All operations are pure and total; no exceptions are raised for ordinary
      inputs. *)
 
@@ -38,6 +42,9 @@ sig
   val overlap : shape -> shape -> bool
   val collide : shape -> shape -> manifold option
 
+  (* Cell indices are limited to +-(2^30 - 1): everything further out, infinities
+     included, shares the outermost cells, so `query` can return extra ids there
+     but misses none. A shape with a NaN coordinate and `Poly []` cover no cell. *)
   structure Grid :
   sig
     type t
