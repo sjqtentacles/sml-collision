@@ -2,9 +2,18 @@
 
    Implementation of GLM: pure linear algebra and transforms.
 
-   Storage: vectors are tuples; matrices are tuples of their column-major
-   elements (m00 is row 0 / col 0). Using plain `real` tuples keeps behaviour
-   byte-identical across MLton and Poly/ML. *)
+   Storage: vectors and quaternions are `real` tuples; `Mat2` and `Mat3` are
+   tuples of their column-major elements (m00 is row 0 / col 0) and `Mat4` is a
+   16-element column-major `real vector`. Only `real` arithmetic and small
+   `int` indices are used, so behaviour is byte-identical across MLton and
+   Poly/ML.
+
+   The GLSL built-ins follow the definitions in the OpenGL Shading Language
+   4.60 specification, sections 8.3 (common functions) and 8.5 (geometric
+   functions). The clip-space variants follow the matrices documented for
+   `glFrustum`/`glOrtho`/`gluPerspective`/`gluPickMatrix` in the OpenGL 2.1
+   reference pages, with the depth row re-derived for a [0, 1] depth range
+   and for a left-handed eye space. *)
 
 structure Glm :> GLM =
 struct
@@ -28,6 +37,88 @@ struct
      of products with every term taken positive, so rounding in the elements and
      in d itself is a small multiple of the machine epsilon times `bound`. *)
   fun isSingular (d, bound) = Real.abs d <= 1E~14 * bound
+
+  (* True for the squared length of a vector that `normalize` managed to make
+     unit length; false for zero, and for NaN and infinite components. *)
+  fun isUnit (s : real) = s > 0.5 andalso s < 2.0
+
+  (* GLSL 4.60 section 8.3 scalars. The Vec structures below define functions
+     of the same names, so they reach these through the *R aliases. *)
+  (* x - floor x rounds up to exactly 1.0 for a tiny negative x (~1E~20);
+     the largest real below 1 keeps the result in [0, 1). NaN passes through
+     (and an infinite x gives NaN), since the comparison is then false. *)
+  val belowOne = Real.nextAfter (1.0, 0.0)
+  fun fract (x : real) =
+    let val r = x - Real.realFloor x in if r >= 1.0 then belowOne else r end
+  fun sign (x : real) = if x > 0.0 then 1.0 else if x < 0.0 then ~1.0 else 0.0
+  fun step (edge : real, x : real) = if x < edge then 0.0 else 1.0
+  fun hermite (t : real) = t * t * (3.0 - 2.0 * t)
+  (* smoothstep when edge1 - edge0 is not finite. Finite edges whose
+     difference overflows are halved first. With an infinite edge the result
+     is the limit as that edge goes to infinity: every x strictly between the
+     edges is infinitely far from the infinite one, and half way when both
+     are infinite. Reversed edges mirror the curve, as in the ordinary case. *)
+  fun smoothstepWide (e0 : real, e1 : real, x : real) : real =
+    if Real.isNan e0 orelse Real.isNan e1 orelse Real.isNan x then e0 + e1 + x
+    else if Real.isFinite e0 andalso Real.isFinite e1 then
+      hermite (clamp ((x * 0.5 - e0 * 0.5) / (e1 * 0.5 - e0 * 0.5), 0.0, 1.0))
+    else
+      let
+        val rising = e0 < e1
+        val (lo, hi) = if rising then (e0, e1) else (e1, e0)
+        val r = if x <= lo then 0.0
+                else if x >= hi then 1.0
+                else if Real.isFinite hi then 1.0
+                else if Real.isFinite lo then 0.0
+                else 0.5
+      in if rising then r else 1.0 - r end
+  fun smoothstep (e0 : real, e1 : real, x : real) =
+    if Real.== (e0, e1) then step (e0, x)
+    else
+      let val d = e1 - e0
+      in
+        if Real.isFinite d then hermite (clamp ((x - e0) / d, 0.0, 1.0))
+        else smoothstepWide (e0, e1, x)
+      end
+  (* GLSL min and max: `y < x ? y : x` and `x < y ? y : x`. Unlike `Real.min`
+     and `Real.max` these are the same on every compiler for 0.0 against ~0.0
+     (the first argument is returned) and for NaN (the first argument is
+     returned whenever either is NaN). *)
+  fun minR (x : real, y : real) = if y < x then y else x
+  fun maxR (x : real, y : real) = if x < y then y else x
+  fun finite2 (a, b) = Real.isFinite a andalso Real.isFinite b
+  fun finite3 (a, b, c) = finite2 (a, b) andalso Real.isFinite c
+  fun finite4 (a, b, c, d) = finite2 (a, b) andalso finite2 (c, d)
+  val fractR = fract
+  val signR = sign
+  val clampR = clamp
+
+  (* GLSL 4.60 section 8.5, written once over the operations of any vector
+     size. I is the incident vector, N the (unit) normal. *)
+  fun reflectWith (dot, sub, scale) (i, n) =
+    sub (i, scale (2.0 * dot (n, i), n))
+  fun refractWith (dot, sub, scale, zero) (i, n, eta : real) =
+    let
+      val d : real = dot (n, i)
+      val k = 1.0 - eta * eta * (1.0 - d * d)
+    in
+      if k < 0.0 then zero   (* total internal reflection *)
+      else sub (scale (eta, i), scale (eta * d + Math.sqrt k, n))
+    end
+  fun faceforwardWith (dot, neg) (n, i, nref) =
+    if dot (nref, i) < 0.0 then n else neg n
+  fun projectOntoWith (dot, scale, normalize) (a, b) =
+    let val n = normalize b in scale (dot (a, n), n) end
+  (* 2 atan2 (|a - b|, |a + b|) on the unit vectors: unlike acos of the dot
+     product it keeps full precision near 0 and pi. *)
+  fun angleWith (lengthSq, length, add, sub, normalize) (a, b) =
+    let
+      val a' = normalize a and b' = normalize b
+    in
+      if isUnit (lengthSq a') andalso isUnit (lengthSq b')
+      then 2.0 * Math.atan2 (length (sub (a', b')), length (add (a', b')))
+      else 0.0
+    end
 
   structure Vec2 =
   struct
@@ -69,6 +160,41 @@ struct
     fun approx eps ((a,b),(c,d)) =
       Real.abs (a-c) <= eps andalso Real.abs (b-d) <= eps
     fun toString (a,b) = "(" ^ rstr a ^ ", " ^ rstr b ^ ")"
+
+    val one = (1.0, 1.0)
+    val unitX = (1.0, 0.0)
+    val unitY = (0.0, 1.0)
+    fun fromList ([a,b] : real list) : t option = SOME (a, b)
+      | fromList _ = NONE
+    fun map (f : real -> real) ((a,b) : t) : t = (f a, f b)
+    fun map2 (f : real * real -> real) ((a,b) : t, (c,d) : t) : t =
+      (f (a,c), f (b,d))
+    fun clamp ((a,b) : t, (l1,l2) : t, (h1,h2) : t) : t =
+      (clampR (a,l1,h1), clampR (b,l2,h2))
+
+    fun normalizeOpt u =
+      let val n = normalize u in if isUnit (lengthSq n) then SOME n else NONE end
+    fun toTuple (u : t) = u
+    fun min p = map2 minR p
+    fun max p = map2 maxR p
+    fun abs u = map Real.abs u
+    fun floor u = map Real.realFloor u
+    fun ceil u = map Real.realCeil u
+    fun fract u = map fractR u
+    fun sign u = map signR u
+    fun reflect p = reflectWith (dot, sub, scale) p
+    fun refract p = refractWith (dot, sub, scale, zero) p
+    fun faceforward p = faceforwardWith (dot, neg) p
+    fun projectOnto p = projectOntoWith (dot, scale, normalize) p
+    fun angle p = angleWith (lengthSq, length, add, sub, normalize) p
+
+    (* the vector turned a quarter turn counter-clockwise *)
+    fun perp ((a,b) : t) : t = (0.0 - b, a)
+    (* z component of the 3D cross product: |u| |w| sin (angle from u to w) *)
+    fun cross ((a,b) : t, (c,d) : t) : real = a*d - b*c
+    fun rotate (angle, (a,b) : t) : t =
+      let val c = Math.cos angle and s = Math.sin angle
+      in (c*a - s*b, s*a + c*b) end
   end
 
   structure Vec3 =
@@ -115,6 +241,37 @@ struct
       Real.abs (a-d) <= eps andalso Real.abs (b-e) <= eps
       andalso Real.abs (c-f) <= eps
     fun toString (a,b,c) = "(" ^ rstr a ^ ", " ^ rstr b ^ ", " ^ rstr c ^ ")"
+
+    val one = (1.0, 1.0, 1.0)
+    val unitX = (1.0, 0.0, 0.0)
+    val unitY = (0.0, 1.0, 0.0)
+    val unitZ = (0.0, 0.0, 1.0)
+    fun fromList ([a,b,c] : real list) : t option = SOME (a, b, c)
+      | fromList _ = NONE
+    fun map (f : real -> real) ((a,b,c) : t) : t = (f a, f b, f c)
+    fun map2 (f : real * real -> real) ((a,b,c) : t, (d,e,g) : t) : t =
+      (f (a,d), f (b,e), f (c,g))
+    fun clamp ((a,b,c) : t, (l1,l2,l3) : t, (h1,h2,h3) : t) : t =
+      (clampR (a,l1,h1), clampR (b,l2,h2), clampR (c,l3,h3))
+
+    fun normalizeOpt u =
+      let val n = normalize u in if isUnit (lengthSq n) then SOME n else NONE end
+    fun toTuple (u : t) = u
+    fun min p = map2 minR p
+    fun max p = map2 maxR p
+    fun abs u = map Real.abs u
+    fun floor u = map Real.realFloor u
+    fun ceil u = map Real.realCeil u
+    fun fract u = map fractR u
+    fun sign u = map signR u
+    fun reflect p = reflectWith (dot, sub, scale) p
+    fun refract p = refractWith (dot, sub, scale, zero) p
+    fun faceforward p = faceforwardWith (dot, neg) p
+    fun projectOnto p = projectOntoWith (dot, scale, normalize) p
+    fun angle p = angleWith (lengthSq, length, add, sub, normalize) p
+
+    fun fromVec2 ((a,b) : Vec2.t, c) : t = (a, b, c)
+    fun xy ((a,b,_) : t) : Vec2.t = (a, b)
   end
 
   structure Vec4 =
@@ -164,6 +321,38 @@ struct
       andalso Real.abs (c-g) <= eps andalso Real.abs (d-h) <= eps
     fun toString (a,b,c,d) =
       "(" ^ rstr a ^ ", " ^ rstr b ^ ", " ^ rstr c ^ ", " ^ rstr d ^ ")"
+
+    val one = (1.0, 1.0, 1.0, 1.0)
+    val unitX = (1.0, 0.0, 0.0, 0.0)
+    val unitY = (0.0, 1.0, 0.0, 0.0)
+    val unitZ = (0.0, 0.0, 1.0, 0.0)
+    val unitW = (0.0, 0.0, 0.0, 1.0)
+    fun fromList ([a,b,c,d] : real list) : t option = SOME (a, b, c, d)
+      | fromList _ = NONE
+    fun map (f : real -> real) ((a,b,c,d) : t) : t = (f a, f b, f c, f d)
+    fun map2 (f : real * real -> real) ((a,b,c,d) : t, (e,g,h,i) : t) : t =
+      (f (a,e), f (b,g), f (c,h), f (d,i))
+    fun clamp ((a,b,c,d) : t, (l1,l2,l3,l4) : t, (h1,h2,h3,h4) : t) : t =
+      (clampR (a,l1,h1), clampR (b,l2,h2), clampR (c,l3,h3), clampR (d,l4,h4))
+
+    fun normalizeOpt u =
+      let val n = normalize u in if isUnit (lengthSq n) then SOME n else NONE end
+    fun toTuple (u : t) = u
+    fun min p = map2 minR p
+    fun max p = map2 maxR p
+    fun abs u = map Real.abs u
+    fun floor u = map Real.realFloor u
+    fun ceil u = map Real.realCeil u
+    fun fract u = map fractR u
+    fun sign u = map signR u
+    fun reflect p = reflectWith (dot, sub, scale) p
+    fun refract p = refractWith (dot, sub, scale, zero) p
+    fun faceforward p = faceforwardWith (dot, neg) p
+    fun projectOnto p = projectOntoWith (dot, scale, normalize) p
+    fun angle p = angleWith (lengthSq, length, add, sub, normalize) p
+
+    fun fromVec3 ((a,b,c) : Vec3.t, d) : t = (a, b, c, d)
+    fun xyz ((a,b,c,_) : t) : Vec3.t = (a, b, c)
   end
 
   fun matToString (label, els) =
@@ -218,6 +407,26 @@ struct
     fun approx eps (a, b) =
       ListPair.all (fn (p,q) => Real.abs (p-q) <= eps) (toList a, toList b)
     fun toString m = matToString ("Mat2", toList m)
+
+    fun fromListOpt ([a,b,c,d] : real list) : t option = SOME (a,b,c,d)
+      | fromListOpt _ = NONE
+
+    fun col ((a,b,c,d) : t, j) : Vec2.t =
+      case j of 0 => (a,b) | 1 => (c,d) | _ => raise Subscript
+    fun row ((a,b,c,d) : t, i) : Vec2.t =
+      case i of 0 => (a,c) | 1 => (b,d) | _ => raise Subscript
+    fun get (m, i, j) : real =
+      let val (x, y) = col (m, j)
+      in case i of 0 => x | 1 => y | _ => raise Subscript end
+    fun trace ((a,_,_,d) : t) : real = a + d
+    (* outerProduct (c, r) = c * transpose r, as GLSL: element (i, j) = c_i r_j *)
+    fun outerProduct ((c0,c1) : Vec2.t, (r0,r1) : Vec2.t) : t =
+      (c0*r0, c1*r0, c0*r1, c1*r1)
+
+    fun rotate angle : t =
+      let val c = Math.cos angle and s = Math.sin angle
+      in (c, s, 0.0 - s, c) end
+    fun scaleM ((sx, sy) : Vec2.t) : t = (sx, 0.0, 0.0, sy)
   end
 
   structure Mat3 =
@@ -325,6 +534,41 @@ struct
     fun approx eps (a, b) =
       ListPair.all (fn (p,q) => Real.abs (p-q) <= eps) (toList a, toList b)
     fun toString m = matToString ("Mat3", toList m)
+
+    fun fromListOpt ([a,b,c,d,e,f,g,h,i] : real list) : t option =
+          SOME (a,b,c,d,e,f,g,h,i)
+      | fromListOpt _ = NONE
+
+    fun col ((a,b,c,d,e,f,g,h,i) : t, j) : Vec3.t =
+      case j of 0 => (a,b,c) | 1 => (d,e,f) | 2 => (g,h,i)
+              | _ => raise Subscript
+    fun row (m, i) : Vec3.t = col (transpose m, i)
+    fun get (m, i, j) : real =
+      let val (x, y, z) = col (m, j)
+      in case i of 0 => x | 1 => y | 2 => z | _ => raise Subscript end
+    fun trace ((a,_,_,_,e,_,_,_,i) : t) : real = a + e + i
+    fun outerProduct ((c0,c1,c2) : Vec3.t, (r0,r1,r2) : Vec3.t) : t =
+      (c0*r0, c1*r0, c2*r0,  c0*r1, c1*r1, c2*r1,  c0*r2, c1*r2, c2*r2)
+
+    fun fromMat2 ((a,b,c,d) : Mat2.t) : t =
+      (a,b,0.0, c,d,0.0, 0.0,0.0,1.0)
+    fun toMat2 ((a,b,_,d,e,_,_,_,_) : t) : Mat2.t = (a,b,d,e)
+
+    (* Homogeneous 2D transforms: the point (x, y) is the column (x, y, 1). *)
+    fun translate ((x, y) : Vec2.t) : t = (1.0,0.0,0.0, 0.0,1.0,0.0, x,y,1.0)
+    fun rotate angle : t =
+      let val c = Math.cos angle and s = Math.sin angle
+      in (c,s,0.0, 0.0 - s,c,0.0, 0.0,0.0,1.0) end
+    fun scaleM ((sx, sy) : Vec2.t) : t = (sx,0.0,0.0, 0.0,sy,0.0, 0.0,0.0,1.0)
+    fun transformPoint (m, (x, y) : Vec2.t) : Vec2.t =
+      let val (rx, ry, rw) = mulV (m, (x, y, 1.0))
+      in if Real.== (rw, 0.0) then (rx, ry) else (rx/rw, ry/rw) end
+    fun transformPointOpt (m, (x, y) : Vec2.t) : Vec2.t option =
+      let val (rx, ry, rw) = mulV (m, (x, y, 1.0))
+        val r = (rx/rw, ry/rw)
+      in if canDivide (Real.abs rw) andalso finite2 r then SOME r else NONE end
+    fun transformDir (m, (x, y) : Vec2.t) : Vec2.t =
+      let val (rx, ry, _) = mulV (m, (x, y, 0.0)) in (rx, ry) end
   end
 
   structure Mat4 =
@@ -607,6 +851,160 @@ struct
     fun approx eps (a, b) =
       ListPair.all (fn (p,q) => Real.abs (p-q) <= eps) (toList a, toList b)
     fun toString m = matToString ("Mat4", toList m)
+
+    fun fromListOpt xs =
+      if List.length xs = 16 then SOME (Vector.fromList xs) else NONE
+
+    fun get (m, r, c) : real =
+      if r < 0 orelse r > 3 orelse c < 0 orelse c > 3 then raise Subscript
+      else idx (m, r, c)
+    fun row (m, r) : Vec4.t = (get (m,r,0), get (m,r,1), get (m,r,2), get (m,r,3))
+    fun col (m, c) : Vec4.t = (get (m,0,c), get (m,1,c), get (m,2,c), get (m,3,c))
+    fun trace m : real = idx (m,0,0) + idx (m,1,1) + idx (m,2,2) + idx (m,3,3)
+    fun outerProduct (c : Vec4.t, r : Vec4.t) =
+      let
+        val cv = Vector.fromList (Vec4.toList c)
+        val rv = Vector.fromList (Vec4.toList r)
+      in
+        build (fn k => Vector.sub (cv, k mod 4) * Vector.sub (rv, k div 4))
+      end
+
+    (* Build from (index, value) pairs of column-major elements; the rest are
+       zero. Like `build`, this keeps each projection builder tiny. *)
+    fun sparse entries : t =
+      let val a = Array.array (16, 0.0)
+      in List.app (fn (i, v) => Array.update (a, i, v)) entries
+       ; build (fn k => Array.sub (a, k)) end
+
+    fun toMat3 m : Mat3.t =
+      (idx (m,0,0), idx (m,1,0), idx (m,2,0),
+       idx (m,0,1), idx (m,1,1), idx (m,2,1),
+       idx (m,0,2), idx (m,1,2), idx (m,2,2))
+    fun fromMat3 ((a,b,c,d,e,f,g,h,i) : Mat3.t) : t =
+      Vector.fromList [a,b,c,0.0, d,e,f,0.0, g,h,i,0.0, 0.0,0.0,0.0,1.0]
+
+    (* The matrix that transforms normals: the inverse transpose of the
+       upper-left 3x3. *)
+    fun normalMatrix m : Mat3.t option =
+      case Mat3.inverse (toMat3 m) of
+        SOME (inv as (a,b,c,d,e,f,g,h,i)) =>
+          if finite3 (a,b,c) andalso finite3 (d,e,f) andalso finite3 (g,h,i)
+          then SOME (Mat3.transpose inv) else NONE
+      | NONE => NONE
+
+    (* [ A t ; 0 1 ]^-1 = [ A^-1  -A^-1 t ; 0 1 ] *)
+    fun inverseAffine m : t option =
+      if not (Vec4.equal (row (m, 3), (0.0, 0.0, 0.0, 1.0))) then NONE
+      else
+        case Mat3.inverse (toMat3 m) of
+          NONE => NONE
+        | SOME inv =>
+            let
+              val (tx, ty, tz) =
+                Mat3.mulV (inv, (idx (m,0,3), idx (m,1,3), idx (m,2,3)))
+              val (a,b,c,d,e,f,g,h,i) = inv
+              val r = Vector.fromList
+                        [a,b,c,0.0, d,e,f,0.0, g,h,i,0.0,
+                         0.0 - tx, 0.0 - ty, 0.0 - tz, 1.0]
+            in
+              if Vector.all Real.isFinite r then SOME r else NONE
+            end
+
+    fun shear {xy, xz, yx, yz, zx, zy} =
+      fromRows ((1.0, xy,  xz,  0.0),
+                (yx,  1.0, yz,  0.0),
+                (zx,  zy,  1.0, 0.0),
+                (0.0, 0.0, 0.0, 1.0))
+
+    fun transformPointOpt (m, (x,y,z)) : Vec3.t option =
+      let val (rx,ry,rz,rw) = mulV (m, (x,y,z,1.0))
+        val r = (rx/rw, ry/rw, rz/rw)
+      in if canDivide (Real.abs rw) andalso finite3 r then SOME r
+         else NONE end
+
+    (* --- clip-space and handedness variants ---
+       Each is the OpenGL matrix (`perspective`/`ortho`/`frustum` above) with
+       its depth row re-derived: ZO maps the near and far planes to 0 and 1
+       instead of ~1 and 1; LH takes an eye space that looks down +z. *)
+    fun perspectiveZO {fovy, aspect, near, far} =
+      let val ft = 1.0 / Math.tan (fovy / 2.0)
+      in sparse [(0, ft / aspect), (5, ft), (10, far / (near - far)),
+                 (11, ~1.0), (14, far * near / (near - far))] end
+
+    fun perspectiveLH {fovy, aspect, near, far} =
+      let val ft = 1.0 / Math.tan (fovy / 2.0)
+      in sparse [(0, ft / aspect), (5, ft), (10, (far + near) / (far - near)),
+                 (11, 1.0), (14, 2.0 * far * near / (near - far))] end
+
+    (* The limit of `perspective` as far -> infinity. *)
+    fun infinitePerspective {fovy, aspect, near} =
+      let val ft = 1.0 / Math.tan (fovy / 2.0)
+      in sparse [(0, ft / aspect), (5, ft), (10, ~1.0), (11, ~1.0),
+                 (14, ~2.0 * near)] end
+
+    (* `perspective` given a vertical field of view and the viewport size. *)
+    fun perspectiveFov {fov, width, height, near, far} =
+      let val h = Math.cos (fov / 2.0) / Math.sin (fov / 2.0)
+      in sparse [(0, h * height / width), (5, h),
+                 (10, (far + near) / (near - far)), (11, ~1.0),
+                 (14, 2.0 * far * near / (near - far))] end
+
+    fun orthoWith (zz, tz) {left, right, bottom, top} =
+      sparse [(0, 2.0 / (right - left)), (5, 2.0 / (top - bottom)), (10, zz),
+              (12, (right + left) / (left - right)),
+              (13, (top + bottom) / (bottom - top)), (14, tz), (15, 1.0)]
+
+    fun orthoZO {left, right, bottom, top, near, far} =
+      orthoWith (1.0 / (near - far), near / (near - far))
+        {left = left, right = right, bottom = bottom, top = top}
+
+    fun orthoLH {left, right, bottom, top, near, far} =
+      orthoWith (2.0 / (far - near), (far + near) / (near - far))
+        {left = left, right = right, bottom = bottom, top = top}
+
+    (* `gluOrtho2D`: `ortho` with near = ~1 and far = 1. *)
+    fun ortho2D r = orthoWith (~1.0, 0.0) r
+
+    fun frustumZO {left, right, bottom, top, near, far} =
+      sparse [(0, 2.0 * near / (right - left)), (5, 2.0 * near / (top - bottom)),
+              (8, (right + left) / (right - left)),
+              (9, (top + bottom) / (top - bottom)),
+              (10, far / (near - far)), (11, ~1.0),
+              (14, far * near / (near - far))]
+
+    (* `gluPickMatrix`: maps the delta-sized window rectangle centred on
+       `center` to the whole of clip space. *)
+    fun pickMatrix {center = (cx, cy) : Vec2.t, delta = (dx, dy) : Vec2.t,
+                    viewport = {x, y, width, height}} =
+      if dx > 0.0 andalso dy > 0.0 then
+        mul (translate ((width - 2.0 * (cx - x)) / dx,
+                        (height - 2.0 * (cy - y)) / dy, 0.0),
+             scaleM (width / dx, height / dy, 1.0))
+      else id
+
+    fun lookAtOpt (args as {eye, center, up}) =
+      let
+        (* eye = center needs no test of its own: `normalize` of the zero
+           vector is the zero vector, so the sine below is 0 *)
+        val f = Vec3.normalize (Vec3.sub (center, eye))
+        val sine = Vec3.length (Vec3.cross (f, Vec3.normalize up))
+      in
+        (* the same limit below which `lookAt` replaces `up`; the negated
+           test also rejects NaN *)
+        if sine > 1E~13 then
+          let val m = lookAt args
+          in if Vector.all Real.isFinite m then SOME m else NONE end
+        else NONE
+      end
+
+    (* In a left-handed world the camera's right is cross (up, f) and it looks
+       down +z, so the x and z rows of the right-handed matrix change sign. *)
+    fun lookAtLH args =
+      let val m = lookAt args
+      in build (fn k => if k mod 4 = 0 orelse k mod 4 = 2
+                        then 0.0 - Vector.sub (m, k)
+                        else Vector.sub (m, k))
+      end
   end
 
   structure Quat =
@@ -772,6 +1170,116 @@ struct
       andalso Real.abs (c-g) <= eps andalso Real.abs (d-h) <= eps
     fun toString (a,b,c,d) =
       "Quat(" ^ rstr a ^ ", " ^ rstr b ^ ", " ^ rstr c ^ ", " ^ rstr d ^ ")"
+
+    fun neg (a,b,c,d) : t = (~a, ~b, ~c, ~d)
+    fun lengthSq q = dot (q, q)
+    fun normalizeOpt (q : t) : t option =
+      let val n = Vec4.normalize q
+      in if isUnit (dot (n, n)) then SOME n else NONE end
+
+    (* conj q / |q|^2, computed as conj (q / |q|) / |q| so that neither very
+       large nor very small quaternions overflow on the way. *)
+    fun inverse q =
+      case normalizeOpt q of
+        NONE => NONE
+      | SOME n =>
+          let val len = length q
+            val r = scale (1.0 / len, conj n)
+          in if canDivide len andalso finite4 r then SOME r else NONE end
+
+    fun toMat3 q = Mat4.toMat3 (toMat4 q)
+    fun fromMat4 m = fromMat3 (Mat4.toMat3 m)
+
+    fun vecPart ((_,b,c,d) : t) : Vec3.t = (b, c, d)
+    (* In [0, 2 pi]: q and ~q are the same rotation but report angles that
+       add up to 2 pi, about opposite axes. *)
+    fun angle q =
+      let val n = normalize q
+      in 2.0 * Math.atan2 (Vec3.length (vecPart n), w n) end
+    fun axis q =
+      case Vec3.normalizeOpt (vecPart (normalize q)) of
+        SOME a => a
+      | NONE => (0.0, 0.0, 1.0)
+    fun toAxisAngle q = (axis q, angle q)
+
+    fun nlerp (q1, q2, t) =
+      let val q2 = if dot (q1, q2) < 0.0 then neg q2 else q2
+      in normalize (Vec4.lerp (q1, q2, t)) end
+
+    (* Shortest arc between unit vectors a and b with a.b > ~1: the quaternion
+       (1 + a.b, a x b), normalised. *)
+    fun arc (a, b) : t =
+      let
+        val r = Array.array (4, 0.0)
+        val () = Array.update (r, 0, 1.0 + Vec3.dot (a, b))
+        val (cx, cy, cz) = Vec3.cross (a, b)
+        val () = Array.update (r, 1, cx)
+        val () = Array.update (r, 2, cy)
+        val () = Array.update (r, 3, cz)
+      in
+        normalize (Array.sub (r,0), Array.sub (r,1), Array.sub (r,2), Array.sub (r,3))
+      end
+
+    (* q * (0, p): q after a half turn about the unit axis p. The product is
+       written out and passed through an array, like `blend` above, because
+       inlining `arc` and `mul` into `fromTo` overflows Poly/ML's FP registers
+       ("asFPReg raised while compiling"). *)
+    fun afterHalfTurn ((qw,qx,qy,qz) : t, (px,py,pz) : Vec3.t) : t =
+      let
+        val r = Array.array (4, 0.0)
+        val () = Array.update (r, 0, ~(qx*px) - qy*py - qz*pz)
+        val () = Array.update (r, 1, qw*px + qy*pz - qz*py)
+        val () = Array.update (r, 2, qw*py - qx*pz + qz*px)
+        val () = Array.update (r, 3, qw*pz + qx*py - qy*px)
+      in
+        (Array.sub (r,0), Array.sub (r,1), Array.sub (r,2), Array.sub (r,3))
+      end
+
+    (* (Nearly) opposite unit vectors: `arc` would divide two tiny numbers.
+       Turn a half turn about an axis p at right angles to a, which gives ~a
+       exactly, then take the short arc from ~a to b. With p along a x b the
+       two steps turn about the same axis, so together they are the shortest
+       arc: a turn of pi - (pi - angle) about a x b. The cross product of
+       nearly opposite vectors is tiny and no longer exactly at right angles
+       to a, so its component along a is removed first; what matters for
+       landing on b is that p is at right angles to a, and that holds to
+       rounding however poorly the direction of a x b is resolved. Only when
+       nothing is left of it (exactly opposite vectors, where every
+       perpendicular axis gives a shortest arc) is an arbitrary one used. *)
+    fun perpendicular a : Vec3.t =
+      Vec3.normalize (Vec3.cross (Mat4.awayFrom a, a))
+    fun halfTurnAxis (a, b) : Vec3.t =
+      let
+        val c = Vec3.cross (a, b)
+        val c' = Vec3.sub (c, Vec3.scale (Vec3.dot (c, a), a))
+      in
+        case Vec3.normalizeOpt c' of
+          SOME p => p
+        | NONE => perpendicular a
+      end
+    fun arcOpposite (a, b) : t =
+      afterHalfTurn (arc (Vec3.neg a, b), halfTurnAxis (a, b))
+
+    fun fromTo (a, b) =
+      case (Vec3.normalizeOpt a, Vec3.normalizeOpt b) of
+        (SOME a, SOME b) =>
+          (* past 120 degrees the two-step form is the better conditioned *)
+          if Vec3.dot (a, b) > ~0.5 then arc (a, b)
+          else arcOpposite (a, b)
+      | _ => id
+
+    (* The rotation taking ~z to `forward` and +y towards `up`: the inverse of
+       the rotation part of `Mat4.lookAt`. *)
+    fun lookRotation {forward, up} =
+      case Vec3.normalizeOpt forward of
+        NONE => id
+      | SOME f =>
+          let
+            val s = Vec3.normalize (Vec3.cross (f, Mat4.usableUp (f, up)))
+            val u = Vec3.cross (s, f)
+          in
+            normalize (fromMat3 (Mat3.fromCols (s, u, Vec3.neg f)))
+          end
   end
 
   (* gluProject: obj -> clip via proj*model, perspective divide to NDC, then
@@ -816,4 +1324,53 @@ struct
             else (rx / rw, ry / rw, rz / rw)
           end
     end
+  (* --- option-returning and [0, 1]-depth forms of project/unproject --- *)
+
+  type viewport = { x : real, y : real, width : real, height : real }
+
+  (* clip coordinates -> window coordinates; `zo` says clip z is already a
+     [0, 1] depth *)
+  fun clipToWindow zo ({x = vx, y = vy, width, height} : viewport,
+                       (cx, cy, cz, cw)) : Vec3.t option =
+    if canDivide (Real.abs cw) then
+      let
+        val nx = cx / cw
+        val ny = cy / cw
+        val nz = cz / cw
+        val r = (vx + width  * (nx + 1.0) / 2.0,
+                 vy + height * (ny + 1.0) / 2.0,
+                 if zo then nz else (nz + 1.0) / 2.0)
+      in
+        if finite3 r then SOME r else NONE
+      end
+    else NONE
+
+  fun windowToNdc zo ({x = vx, y = vy, width, height} : viewport,
+                      (wx, wy, wz) : Vec3.t) : Vec4.t =
+    (2.0 * (wx - vx) / width - 1.0,
+     2.0 * (wy - vy) / height - 1.0,
+     if zo then wz else 2.0 * wz - 1.0,
+     1.0)
+
+  fun projectGen zo {obj = (ox, oy, oz), model, proj, viewport} =
+    clipToWindow zo
+      (viewport, Mat4.mulV (Mat4.mul (proj, model), (ox, oy, oz, 1.0)))
+
+  fun unprojectWithGen zo inv {win, viewport} =
+    let val (rx, ry, rz, rw) = Mat4.mulV (inv, windowToNdc zo (viewport, win))
+      val r = (rx / rw, ry / rw, rz / rw)
+    in if canDivide (Real.abs rw) andalso finite3 r then SOME r
+       else NONE end
+
+  fun unprojectGen zo {win, model, proj, viewport} =
+    case Mat4.inverse (Mat4.mul (proj, model)) of
+      NONE => NONE
+    | SOME inv => unprojectWithGen zo inv {win = win, viewport = viewport}
+
+  fun projectOpt a = projectGen false a
+  fun projectZO a = projectGen true a
+  fun unprojectOpt a = unprojectGen false a
+  fun unprojectZO a = unprojectGen true a
+  fun unprojectWith inv a = unprojectWithGen false inv a
+  fun unprojectWithZO inv a = unprojectWithGen true inv a
 end
